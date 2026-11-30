@@ -127,6 +127,35 @@ Supported video extensions when scanning directories: `.mp4`, `.avi`, `.mov`, `.
 
 ---
 
+## Desktop GUI & Packaging
+
+Launch the desktop GUI (built with Python's standard `tkinter` and `Pillow`, reusing the pipeline from `main.py`):
+
+```bash
+python gui.py
+```
+
+### GUI Features
+- Add one or more video files or folders via file dialogs (automatically preloads any default videos found in `./sample_videos` or `.`).
+- Configure output Excel path, frame step (`--every-n-frames`), and inference device (`gpu:0` or `cpu`).
+- Runs inference in a background thread with live activity logs, status updates, and a stop button between videos.
+- Inspect detected plates directly in the results table with live **Vehicle Detection** and **Cropped Plate** previews, and open the generated Excel report or output folder in one click.
+
+### Packaging for Customers (PyInstaller)
+
+Because `gui.py` uses `tkinter` (built into Python) and packages already in `requirements.txt`, you can bundle it into a standalone folder distribution with PyInstaller:
+
+```bash
+pip install pyinstaller
+pyinstaller --noconfirm --windowed --name "IndianANPR" \
+  --collect-all paddlex --collect-all paddleocr --collect-all paddle \
+  gui.py
+```
+
+The distributable application will be created under `dist/IndianANPR/`.
+
+---
+
 ## Output
 
 1. **Terminal Summary**: Prints per-video progress, total unique vehicles identified, motorcycle vs. four-wheeler counts, and each recognized plate with detection count, best confidence, and best frame number.
