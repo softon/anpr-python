@@ -6,6 +6,7 @@ try:
 except ImportError:
     pass
 
+import argparse
 import cv2
 import re
 import os
@@ -22,7 +23,8 @@ from openpyxl.styles import Font, PatternFill, Alignment
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 OUTPUT_DIR = Path("./anpr_benchmark_output")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_OUTPUT_FILE = OUTPUT_DIR / "anpr_benchmark_with_images.xlsx"
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv"}
 
 # High-quality thumbnail display settings for Excel
 EXCEL_IMG_HEIGHT = 100   # Display height in Excel (pixels)
@@ -119,36 +121,46 @@ def normalize_indian_plate(text):
     return t, False
 
 
-# Initialize Models on GPU
-print("Loading GPU models (Vehicle Detector, Bike/Motorcycle Detector, Text Detector, Text Recognizer)...")
 VEHICLE_MODEL_DIR = "/opt/traffic/models/.paddlex/official_models/PP-YOLOE-S_vehicle"
 PICODET_MODEL_DIR = "/opt/traffic/models/.paddlex/official_models/PicoDet-S"
 DET_MODEL_DIR = "/opt/traffic/models/.paddlex/official_models/PP-OCRv6_medium_det"
 REC_MODEL_DIR = "/opt/traffic/models/.paddlex/official_models/PP-OCRv6_medium_rec"
 
-# 1. Primary 4-Wheel Vehicle Detector
-v_kwargs = {"model_name": "PP-YOLOE-S_vehicle", "device": "gpu:0"}
-if Path(VEHICLE_MODEL_DIR).exists():
-    v_kwargs["model_dir"] = VEHICLE_MODEL_DIR
-vehicle_det = paddlex.create_model(**v_kwargs)
+vehicle_det = None
+bike_det = None
+text_det = None
+text_rec = None
 
-# 2. Bike & Two-Wheeler Detector (detects motorcycle, bicycle, and seated riders)
-p_kwargs = {"model_name": "PicoDet-S", "device": "gpu:0"}
-if Path(PICODET_MODEL_DIR).exists():
-    p_kwargs["model_dir"] = PICODET_MODEL_DIR
-bike_det = paddlex.create_model(**p_kwargs)
 
-# 3. High-Accuracy Text Detector & Recognizer
-det_kwargs = {"model_name": "PP-OCRv6_medium_det", "device": "gpu:0"}
-if Path(DET_MODEL_DIR).exists():
-    det_kwargs["model_dir"] = DET_MODEL_DIR
-text_det = TextDetection(**det_kwargs)
+def load_models(device="gpu:0"):
+    """Load vehicle, two-wheeler, text detection, and text recognition models."""
+    global vehicle_det, bike_det, text_det, text_rec
 
-rec_kwargs = {"model_name": "PP-OCRv6_medium_rec", "device": "gpu:0"}
-if Path(REC_MODEL_DIR).exists():
-    rec_kwargs["model_dir"] = REC_MODEL_DIR
-text_rec = TextRecognition(**rec_kwargs)
-print("✅ All 4 GPU models loaded successfully on GPU!\n")
+    print(f"Loading models on {device} (Vehicle Detector, Bike/Motorcycle Detector, Text Detector, Text Recognizer)...")
+
+    # 1. Primary 4-Wheel Vehicle Detector
+    v_kwargs = {"model_name": "PP-YOLOE-S_vehicle", "device": device}
+    if Path(VEHICLE_MODEL_DIR).exists():
+        v_kwargs["model_dir"] = VEHICLE_MODEL_DIR
+    vehicle_det = paddlex.create_model(**v_kwargs)
+
+    # 2. Bike & Two-Wheeler Detector (detects motorcycle, bicycle, and seated riders)
+    p_kwargs = {"model_name": "PicoDet-S", "device": device}
+    if Path(PICODET_MODEL_DIR).exists():
+        p_kwargs["model_dir"] = PICODET_MODEL_DIR
+    bike_det = paddlex.create_model(**p_kwargs)
+
+    # 3. High-Accuracy Text Detector & Recognizer
+    det_kwargs = {"model_name": "PP-OCRv6_medium_det", "device": device}
+    if Path(DET_MODEL_DIR).exists():
+        det_kwargs["model_dir"] = DET_MODEL_DIR
+    text_det = TextDetection(**det_kwargs)
+
+    rec_kwargs = {"model_name": "PP-OCRv6_medium_rec", "device": device}
+    if Path(REC_MODEL_DIR).exists():
+        rec_kwargs["model_dir"] = REC_MODEL_DIR
+    text_rec = TextRecognition(**rec_kwargs)
+    print(f"✅ All 4 models loaded successfully on {device}!\n")
 
 
 def compute_iou(boxA, boxB):
@@ -340,6 +352,9 @@ def extract_plates_from_crop(crop, v_type):
 
 def process_video(video_path, every_n_frames=6):
     cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        print(f"⚠️ Could not open video file: {video_path}")
+        return []
     unique_plates = {}
     frame_id = 0
 
@@ -451,15 +466,119 @@ def make_high_res_excel_image(img, tmp_files, display_height=EXCEL_IMG_HEIGHT, s
     return xl_img
 
 
-def main():
-    all_unique_plates = {}
-    video_files = list(Path("./sample_videos").glob("*.mp4"))
-    if not video_files:
-        video_files = sorted(Path(".").glob("*.mp4"))
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Indian Automatic Number Plate Recognition (ANPR) benchmark tool using PaddleX & PaddleOCR."
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        help=(
+            "Input video file(s) or directory(ies) containing videos. "
+            "If omitted, searches ./sample_videos then the current directory."
+        ),
+    )
+    parser.add_argument(
+        "-i", "--input",
+        dest="named_inputs",
+        action="append",
+        default=[],
+        help="Input video file or directory path (can be specified multiple times).",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        default=str(DEFAULT_OUTPUT_FILE),
+        help=f"Output Excel file path (default: {DEFAULT_OUTPUT_FILE}).",
+    )
+    parser.add_argument(
+        "--every-n-frames",
+        type=int,
+        default=6,
+        help="Process every Nth video frame (default: 6).",
+    )
+    parser.add_argument(
+        "--device",
+        default="gpu:0",
+        help="Inference device for PaddleX/PaddleOCR, e.g. 'gpu:0' or 'cpu' (default: gpu:0).",
+    )
+    return parser.parse_args()
 
+
+def _collect_videos_from_dir(directory):
+    return sorted(
+        p for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    )
+
+
+def resolve_video_files(input_paths):
+    """Resolve CLI input files/directories or fall back to default video directories."""
+    resolved = []
+    seen = set()
+
+    def add_video(path):
+        key = path.resolve()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(path)
+
+    if input_paths:
+        for raw_path in input_paths:
+            p = Path(raw_path)
+            if not p.exists():
+                raise FileNotFoundError(f"Input path does not exist: {raw_path}")
+            if p.is_file():
+                add_video(p)
+            elif p.is_dir():
+                dir_videos = _collect_videos_from_dir(p)
+                if not dir_videos:
+                    print(f"⚠️ No supported video files found in directory: {p}")
+                for vp in dir_videos:
+                    add_video(vp)
+            else:
+                raise ValueError(f"Unsupported input path: {raw_path}")
+        return resolved
+
+    sample_dir = Path("./sample_videos")
+    if sample_dir.is_dir():
+        for vp in _collect_videos_from_dir(sample_dir):
+            add_video(vp)
+    if not resolved:
+        for vp in _collect_videos_from_dir(Path(".")):
+            add_video(vp)
+    return resolved
+
+
+def main():
+    args = parse_args()
+
+    if args.every_n_frames < 1:
+        print("❌ --every-n-frames must be at least 1.", file=sys.stderr)
+        sys.exit(1)
+
+    cli_inputs = [*args.inputs, *args.named_inputs]
+    try:
+        video_files = resolve_video_files(cli_inputs)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if not video_files:
+        exts = ", ".join(sorted(VIDEO_EXTENSIONS))
+        print(f"❌ No video files found. Supported extensions: {exts}", file=sys.stderr)
+        sys.exit(1)
+
+    xlsx_path = Path(args.output)
+    if xlsx_path.exists() and xlsx_path.is_dir():
+        xlsx_path = xlsx_path / DEFAULT_OUTPUT_FILE.name
+    xlsx_path.parent.mkdir(parents=True, exist_ok=True)
+
+    load_models(device=args.device)
+
+    all_unique_plates = {}
     for video in video_files:
-        print(f"🎬 Processing {video.name}...")
-        video_results = process_video(video)
+        print(f"🎬 Processing {video}...")
+        video_results = process_video(video, every_n_frames=args.every_n_frames)
         for item in video_results:
             plate = item["best_record"]["ocr_text"]
             if plate not in all_unique_plates:
@@ -550,7 +669,6 @@ def main():
         ws.cell(row=row_idx, column=10, value=r["plate_width_px"]).alignment = Alignment(vertical="center")
 
     # Save Excel File
-    xlsx_path = OUTPUT_DIR / "anpr_benchmark_with_images.xlsx"
     wb.save(str(xlsx_path))
 
     # Cleanup temporary image files
